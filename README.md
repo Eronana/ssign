@@ -120,6 +120,24 @@ ssign --cert-serial 0123456789ABCDEF... app.exe
 Both flags also read `CERTUM_CARD` and `CERTUM_CERT_SERIAL` (empty values are
 ignored), and the same variables apply to `ssign-pkcs11`.
 
+#### Additional certificates
+
+The signature embeds your certificate and the Certum intermediate that issued
+it. `--ac <FILE>` (alias `--add-cert`) embeds more, like `signtool /ac` and
+`osslsigncode -ac` — for example the cross certificate "Certum Trusted Network
+CA 2" issued by "Certum Trusted Network CA", so that a machine that only has the
+older root still builds the chain (a copy is in
+`ssign-core/tests/fixtures/certum-ctnca2-cross.pem`):
+
+```bash
+ssign --ac certum-ctnca2-cross.pem app.exe
+```
+
+The file may be PEM (one or more certificates) or DER, and the option can be
+repeated. Every certificate must parse, or ssign stops before it logs in; one
+that is already in the signature is not added twice. The certificates sit
+outside the signed attributes, so what Certum signs does not change.
+
 ### ⚠️ Security: the OTP is a long-lived secret
 
 `-O/--otp` (env `CERTUM_OTP`) is your **TOTP seed** — the base32 secret behind
@@ -223,7 +241,9 @@ optional `CERTUM_CARD` / `CERTUM_CERT_SERIAL` selectors, as the CLI and
 code. `-ac` embeds the Certum "Code Signing 2021 CA" intermediate so the chain
 verifies; for an EV certificate, pass "Extended Validation Code Signing 2021 CA"
 (`ssign-core/src/certs/cevcsca2021.der`) instead, or UAC shows "Unknown publisher". `ssign-pkcs11/tests/sign-all-formats.sh` signs one file of each format
-end to end.
+end to end. ssign's native signer now has the same option, `--ac`, for
+certificates beyond the intermediate it already embeds, such as a cross
+certificate (see [Additional certificates](#additional-certificates)).
 
 > **Ubuntu 24.04:** with OpenSSL older than 3.0.13-0ubuntu3.17 (1 December 2026),
 > `osslsigncode` can crash while it signs, whatever the format
@@ -343,6 +363,25 @@ ssign --cert-serial 0123456789ABCDEF... app.exe
 Ces options lisent aussi `CERTUM_CARD` et `CERTUM_CERT_SERIAL` (les valeurs vides
 sont ignorées), et les mêmes variables s'appliquent à `ssign-pkcs11`.
 
+#### Certificats supplémentaires
+
+La signature embarque votre certificat et l'intermédiaire Certum qui l'a émis.
+`--ac <FICHIER>` (alias `--add-cert`) en embarque d'autres, comme `signtool /ac`
+et `osslsigncode -ac` — par exemple le certificat croisé « Certum Trusted Network
+CA 2 » émis par « Certum Trusted Network CA », pour qu'une machine qui n'a que
+l'ancienne racine construise quand même la chaîne (une copie se trouve dans
+`ssign-core/tests/fixtures/certum-ctnca2-cross.pem`) :
+
+```bash
+ssign --ac certum-ctnca2-cross.pem app.exe
+```
+
+Le fichier peut être en PEM (un ou plusieurs certificats) ou en DER, et l'option
+peut être répétée. Chaque certificat doit être lisible, sinon ssign s'arrête
+avant de se connecter ; un certificat déjà présent dans la signature n'est pas
+ajouté deux fois. Les certificats sont hors des attributs signés : ce que Certum
+signe ne change pas.
+
 ### ⚠️ Sécurité : l'OTP est un secret à longue durée
 
 `-O/--otp` (env `CERTUM_OTP`), c'est votre **seed TOTP** — le secret base32
@@ -450,7 +489,10 @@ demande qu'un seul code. `-ac` embarque l'intermédiaire Certum « Code Signing
 2021 CA » pour que la chaîne se vérifie ; pour un certificat EV, passez plutôt
 « Extended Validation Code Signing 2021 CA » (`ssign-core/src/certs/cevcsca2021.der`),
 sinon la fenêtre UAC affiche « Éditeur inconnu ». `ssign-pkcs11/tests/sign-all-formats.sh`
-signe un fichier de chaque format de bout en bout.
+signe un fichier de chaque format de bout en bout. Le signeur natif de ssign a
+désormais la même option, `--ac`, pour les certificats au-delà de l'intermédiaire
+qu'il embarque déjà, comme un certificat croisé (voir
+[Certificats supplémentaires](#certificats-supplémentaires)).
 
 > **Ubuntu 24.04 :** avec un OpenSSL plus ancien que 3.0.13-0ubuntu3.17 (1er
 > décembre 2026), `osslsigncode` peut planter pendant la signature, quel que soit
