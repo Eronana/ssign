@@ -4,7 +4,8 @@
 //! - `prepare`  : build the SpcIndirectData + signed attributes and return the
 //!   SHA-256 that Certum must sign (over the signed attrs).
 //! - `finalize` : wrap [attrs + signature + cert] into a PKCS#7 SignedData and
-//!   splice it into the PE's certificate table.
+//!   splice it into the PE's certificate table (`finalize_with_certs` also
+//!   embeds additional certificates, e.g. a cross certificate).
 
 use crate::asn1;
 use anyhow::{anyhow, bail, Context, Result};
@@ -157,6 +158,67 @@ pub fn pem_to_der(cert: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// The X.509 certificates in `bytes`, each as its original DER encoding: a
+/// single DER certificate, or every block of a PEM file. Text around the PEM
+/// blocks is ignored, as OpenSSL does; a block that is not a `CERTIFICATE`, or
+/// does not parse as one, is an error, and so is a file with no certificate.
+pub fn parse_certificates(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    const END: &[u8] = b"-----END ";
+    const DASHES: &[u8] = b"-----";
+
+    let der_error = match x509_cert::Certificate::from_der(bytes) {
+        Ok(_) => return Ok(vec![bytes.to_vec()]),
+        Err(e) => e,
+    };
+    let mut certs = Vec::new();
+    let mut rest = bytes;
+    while let Some(start) = find(rest, BEGIN) {
+        let n = certs.len() + 1;
+        let block = &rest[start..];
+        // The block runs through the closing dashes of its "-----END <label>-----".
+        let end = find(block, END)
+            .with_context(|| format!("PEM block {n} has no -----END line"))?
+            + END.len();
+        let len = find(&block[end..], DASHES)
+            .with_context(|| format!("PEM block {n} has an unterminated -----END line"))?
+            + end
+            + DASHES.len();
+        let mut decoder = der::pem::Decoder::new_detect_wrap(&block[..len])
+            .map_err(|e| anyhow!("PEM block {n} is malformed: {e}"))?;
+        let label = decoder.type_label();
+        if label != "CERTIFICATE" {
+            bail!("PEM block {n} is a {label}, not a CERTIFICATE");
+        }
+        let mut der = Vec::new();
+        decoder
+            .decode_to_end(&mut der)
+            .map_err(|e| anyhow!("PEM block {n} is not valid base64: {e}"))?;
+        x509_cert::Certificate::from_der(&der)
+            .with_context(|| format!("PEM block {n} is not an X.509 certificate"))?;
+        certs.push(der);
+        rest = &block[len..];
+    }
+    if certs.is_empty() {
+        return Err(anyhow::Error::new(der_error)
+            .context("neither a PEM file with a CERTIFICATE nor a DER X.509 certificate"));
+    }
+    Ok(certs)
+}
+
+/// [`parse_certificates`] on the file at `path`; errors name the file.
+pub fn load_certificates(path: &Path) -> Result<Vec<Vec<u8>>> {
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("reading certificate file {}", path.display()))?;
+    parse_certificates(&bytes)
+        .with_context(|| format!("no usable certificate in {}", path.display()))
+}
+
+/// The offset of the first `needle` in `haystack`.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 /// Everything needed to finish a signature once Certum returns the RSA bytes.
 pub struct Prepared {
     /// SHA-256 over the DER-encoded signed attributes — this is what Certum signs.
@@ -252,6 +314,22 @@ pub fn finalize(
     cert_der: &[u8],
     timestamp_token: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    finalize_with_certs(prep, signature, cert_der, &[], timestamp_token)
+}
+
+/// [`finalize`], with `additional_certs` (DER) embedded after the leaf and its
+/// Certum intermediate, like `signtool /ac` or `osslsigncode -ac` — e.g. a cross
+/// certificate for machines that only trust an older root. A certificate whose
+/// bytes are already in the set is skipped. The certificates sit outside the
+/// signed attributes, so they change neither the digest Certum signed nor the
+/// signer info.
+pub fn finalize_with_certs(
+    prep: Prepared,
+    signature: &[u8],
+    cert_der: &[u8],
+    additional_certs: &[Vec<u8>],
+    timestamp_token: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let cert = x509_cert::Certificate::from_der(cert_der).context("parsing signing certificate")?;
     let public_key = cert
         .tbs_certificate()
@@ -311,17 +389,23 @@ pub fn finalize(
     ]);
 
     // certificates [0] IMPLICIT SET OF: the leaf plus the Certum intermediate
-    // that issued it, so the chain to the trusted root is complete.
-    let mut certs = cert_der.to_vec();
+    // that issued it, so the chain to the trusted root is complete, then any
+    // additional ones. Emitted in that order, not sorted, as before.
+    let mut certs: Vec<&[u8]> = vec![cert_der];
     if let Some(intermediate) = intermediate_for(&issuer) {
-        certs.extend_from_slice(intermediate);
+        certs.push(intermediate);
+    }
+    for extra in additional_certs {
+        if !certs.contains(&extra.as_slice()) {
+            certs.push(extra);
+        }
     }
 
     let signed_data = asn1::seq(&[
         &asn1::int_one(),
         &asn1::set(&[&sha256_algid]),
         &encap,
-        &asn1::ctx(0, &certs),
+        &asn1::ctx(0, &certs.concat()),
         &asn1::set(&[&signer_info]),
     ]);
 
@@ -602,6 +686,289 @@ mod tests {
         let prep = selftest_prep(1783667881);
         let signature = selftest_signature(&prep);
         assert!(finalize(prep, &signature, other_cert, None).is_err());
+    }
+
+    // ---- additional certificates (`--ac`) ---------------------------------
+
+    /// "Certum Trusted Network CA 2" cross-signed by "Certum Trusted Network
+    /// CA"; the file ends without a newline.
+    const CROSS_PEM: &str = include_str!("../tests/fixtures/certum-ctnca2-cross.pem");
+    const STANDARD_CA: &[u8] = include_bytes!("certs/ccsca2021.der");
+
+    fn cross_der() -> Vec<u8> {
+        pem_to_der(CROSS_PEM.as_bytes()).unwrap()
+    }
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    /// The selftest certificate with its issuer rewritten to the subject of
+    /// Certum's "Code Signing 2021 CA", so that `finalize` embeds that
+    /// intermediate as it would for a real SimplySign certificate. Its own
+    /// signature no longer matches, which nothing here checks; its key is still
+    /// the selftest key, so the cloud signature check still passes.
+    fn leaf_issued_by_certum() -> Vec<u8> {
+        let selftest: &[u8] = include_bytes!("../tests/fixtures/selftest_cert.der");
+        let cert = asn1::children(selftest).unwrap();
+        let mut tbs = asn1::children(cert[0]).unwrap();
+        // TBSCertificate: [0] version, serialNumber, signature, issuer, ...
+        assert_eq!(tbs[0][0], 0xa0);
+        let issuer = subject_der(STANDARD_CA);
+        tbs[3] = &issuer;
+        asn1::seq(&[&asn1::seq(&tbs), cert[1], cert[2]])
+    }
+
+    fn sign_with(leaf: &[u8], additional: &[Vec<u8>]) -> Vec<u8> {
+        let prep = selftest_prep(1783667881);
+        let signature = selftest_signature(&prep);
+        finalize_with_certs(prep, &signature, leaf, additional, None).unwrap()
+    }
+
+    /// The fields of the SignedData embedded in a signed PE: version,
+    /// digestAlgorithms, encapContentInfo, [0] certificates, signerInfos.
+    fn signed_data_fields(pe: &[u8]) -> Vec<Vec<u8>> {
+        let l = pe_layout(pe).unwrap();
+        let win_cert_len = u32le(pe, l.cert_table_off).unwrap() as usize;
+        let pkcs7 = &pe[l.cert_table_off + 8..l.cert_table_off + win_cert_len];
+        let content_info = asn1::children(pkcs7).unwrap();
+        let signed_data = asn1::content(content_info[1]).unwrap();
+        let fields = asn1::children(signed_data).unwrap();
+        assert_eq!(fields.len(), 5);
+        fields.into_iter().map(<[u8]>::to_vec).collect()
+    }
+
+    fn embedded_certificates(pe: &[u8]) -> Vec<Vec<u8>> {
+        let certificates = &signed_data_fields(pe)[3];
+        assert_eq!(certificates[0], 0xa0);
+        asn1::children(certificates)
+            .unwrap()
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    /// The PE checksum written another way: zero the field, add up every
+    /// 16-bit word, fold the carries once at the end, add the file length.
+    fn reference_checksum(pe: &[u8], checksum_off: usize) -> u32 {
+        let mut image = pe.to_vec();
+        image[checksum_off..checksum_off + 4].fill(0);
+        if image.len() % 2 == 1 {
+            image.push(0);
+        }
+        let mut sum: u64 = image
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&w| u16::from_le_bytes(w) as u64)
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u32 + pe.len() as u32
+    }
+
+    #[test]
+    fn embeds_additional_certificates_after_the_leaf_and_the_intermediate() {
+        let leaf = leaf_issued_by_certum();
+        let signed = sign_with(&leaf, &[cross_der()]);
+        assert_eq!(
+            embedded_certificates(&signed),
+            vec![leaf, STANDARD_CA.to_vec(), cross_der()]
+        );
+    }
+
+    #[test]
+    fn skips_additional_certificates_already_in_the_set() {
+        let leaf = leaf_issued_by_certum();
+        let additional = vec![
+            STANDARD_CA.to_vec(), // the intermediate, already embedded
+            cross_der(),
+            leaf.clone(), // the leaf itself
+            cross_der(),  // given twice
+        ];
+        let signed = sign_with(&leaf, &additional);
+        assert_eq!(
+            embedded_certificates(&signed),
+            vec![leaf, STANDARD_CA.to_vec(), cross_der()]
+        );
+    }
+
+    /// Pinned from `finalize` as it was before additional certificates existed
+    /// (0.1.13): without them, the output must stay byte for byte the same.
+    #[test]
+    fn without_additional_certificates_the_output_is_unchanged() {
+        let leaf = leaf_issued_by_certum();
+        let signed = sign_with(&leaf, &[]);
+        assert_eq!(
+            hex::encode_upper(sha256(&signed)),
+            "34C501D884B53951A3863B412365428CD7EF88A359A9B5777AB74A98BABF200A"
+        );
+        let prep = selftest_prep(1783667881);
+        let signature = selftest_signature(&prep);
+        assert_eq!(finalize(prep, &signature, &leaf, None).unwrap(), signed);
+    }
+
+    /// The certificates sit outside the signed attributes: adding some changes
+    /// no other SignedData field, and the authenticated attributes still hash
+    /// to the digest Certum signed.
+    #[test]
+    fn additional_certificates_do_not_change_what_is_signed() {
+        let leaf = leaf_issued_by_certum();
+        let prep = selftest_prep(1783667881);
+        let without = signed_data_fields(&sign_with(&leaf, &[]));
+        let with = signed_data_fields(&sign_with(&leaf, &[cross_der()]));
+        for (i, field) in ["version", "digestAlgorithms", "encapContentInfo"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(without[i], with[i], "{field} changed");
+        }
+        assert_ne!(without[3], with[3]);
+        assert_eq!(without[4], with[4], "signerInfos changed");
+
+        let signer_info = asn1::children(&with[4]).unwrap()[0];
+        let auth_attrs = asn1::children(signer_info).unwrap()[3];
+        assert_eq!(auth_attrs[0], 0xa0);
+        // Re-tagged as the SET OF they were hashed as.
+        let as_signed = asn1::set(&[asn1::content(auth_attrs).unwrap()]);
+        assert_eq!(as_signed, prep.signed_attrs_set);
+        assert_eq!(sha256(&as_signed), prep.to_be_signed);
+    }
+
+    /// The bigger blob still lands right: the WIN_CERTIFICATE length, the
+    /// 8-byte padding, the security directory entry and the PE checksum all
+    /// follow it, and the Authenticode digest is the unsigned file's.
+    #[test]
+    fn a_signature_with_additional_certificates_keeps_the_pe_consistent() {
+        let pe: &[u8] = include_bytes!("../tests/fixtures/hello.exe");
+        let leaf = leaf_issued_by_certum();
+        let without = sign_with(&leaf, &[]);
+        let signed = sign_with(&leaf, &[cross_der()]);
+        let l = pe_layout(&signed).unwrap();
+
+        // The table starts on the 8-byte boundary after the unsigned file and
+        // runs to the end of the output, padded to 8 bytes.
+        assert_eq!(l.cert_table_off, pe.len().next_multiple_of(8));
+        assert_eq!(l.cert_table_off + l.cert_table_size, signed.len());
+        assert_eq!(l.cert_table_size % 8, 0);
+
+        // WIN_CERTIFICATE { dwLength, wRevision 2.0, wCertType PKCS_SIGNED_DATA }
+        // whose dwLength ends exactly where the PKCS#7 DER does.
+        let table = &signed[l.cert_table_off..];
+        let win_cert_len = u32le(table, 0).unwrap() as usize;
+        assert_eq!(&table[4..8], &[0x00, 0x02, 0x02, 0x00]);
+        let pkcs7 = &table[8..win_cert_len];
+        assert_eq!(
+            asn1::content(pkcs7).unwrap().as_ptr_range().end,
+            pkcs7.as_ptr_range().end
+        );
+        assert_eq!(l.cert_table_size, win_cert_len.next_multiple_of(8));
+        assert!(table[win_cert_len..].iter().all(|&b| b == 0));
+        assert!(l.cert_table_size > pe_layout(&without).unwrap().cert_table_size);
+
+        assert_eq!(
+            u32le(&signed, l.checksum_off).unwrap(),
+            reference_checksum(&signed, l.checksum_off)
+        );
+
+        // Before the table, only the checksum and the directory entry changed.
+        for (i, (a, b)) in pe.iter().zip(&signed).enumerate() {
+            let patched = (l.checksum_off..l.checksum_off + 4).contains(&i)
+                || (l.sec_dir_entry_off..l.sec_dir_entry_off + 8).contains(&i);
+            assert!(patched || a == b, "byte {i:#x} changed");
+        }
+        assert_eq!(pe_hash(&signed).unwrap(), pe_hash(pe).unwrap());
+
+        for cert in embedded_certificates(&signed) {
+            x509_cert::Certificate::from_der(&cert).unwrap();
+        }
+    }
+
+    #[test]
+    fn parses_a_pem_certificate() {
+        let certs = parse_certificates(CROSS_PEM.as_bytes()).unwrap();
+        assert_eq!(certs.len(), 1);
+        assert_eq!(
+            hex::encode_upper(sha256(&certs[0])),
+            "08E7EAC998A62C4155CC4CBC5EDA32F5B41A12C012F29AB3433BD366348149F0"
+        );
+    }
+
+    #[test]
+    fn parses_every_certificate_of_a_pem_file_in_order() {
+        let standard_pem =
+            der::pem::encode_string("CERTIFICATE", der::pem::LineEnding::CRLF, STANDARD_CA)
+                .unwrap();
+        let bundle = format!(
+            "Certum Trusted Network CA 2 <- Certum Trusted Network CA\n{CROSS_PEM}\n\n\
+             subject=Certum Code Signing 2021 CA\r\n{standard_pem}"
+        );
+        assert_eq!(
+            parse_certificates(bundle.as_bytes()).unwrap(),
+            vec![cross_der(), STANDARD_CA.to_vec()]
+        );
+    }
+
+    #[test]
+    fn parses_a_der_certificate() {
+        assert_eq!(
+            parse_certificates(STANDARD_CA).unwrap(),
+            vec![STANDARD_CA.to_vec()]
+        );
+    }
+
+    #[test]
+    fn rejects_files_that_are_not_only_certificates() {
+        let key = include_str!("../tests/fixtures/selftest_key.pem");
+        let not_a_cert =
+            der::pem::encode_string("CERTIFICATE", der::pem::LineEnding::LF, &asn1::int_one())
+                .unwrap();
+        let no_end = CROSS_PEM.replace("-----END CERTIFICATE-----", "");
+        let bad_base64 = CROSS_PEM.replacen("MIIF", "M!IF", 1);
+        let mut trailing = STANDARD_CA.to_vec();
+        trailing.push(0);
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("an empty file", Vec::new()),
+            ("text", b"not a certificate\n".to_vec()),
+            (
+                "truncated DER",
+                STANDARD_CA[..STANDARD_CA.len() - 1].to_vec(),
+            ),
+            ("DER with trailing bytes", trailing),
+            ("a private key", key.into()),
+            (
+                "a certificate then a private key",
+                format!("{CROSS_PEM}\n{key}").into(),
+            ),
+            ("a CERTIFICATE block that is not one", not_a_cert.into()),
+            ("a block without its END line", no_end.into()),
+            ("a block with bad base64", bad_base64.into()),
+        ];
+        for (what, bytes) in cases {
+            assert!(parse_certificates(&bytes).is_err(), "accepted {what}");
+        }
+    }
+
+    #[test]
+    fn loads_a_certificate_file_and_names_the_file_on_error() {
+        assert_eq!(
+            load_certificates(&fixture("certum-ctnca2-cross.pem")).unwrap(),
+            vec![cross_der()]
+        );
+        let err = format!(
+            "{:#}",
+            load_certificates(&fixture("selftest_key.pem")).unwrap_err()
+        );
+        assert!(err.contains("selftest_key.pem"), "{err}");
+        assert!(err.contains("PRIVATE KEY"), "{err}");
+        let err = format!(
+            "{:#}",
+            load_certificates(&fixture("no-such-file.pem")).unwrap_err()
+        );
+        assert!(err.contains("no-such-file.pem"), "{err}");
     }
 
     /// End-to-end assembly check with a local self-signed key: prepare -> sign

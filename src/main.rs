@@ -102,6 +102,13 @@ struct Cli {
     #[arg(short = 'u', long, value_name = "URL")]
     url: Option<String>,
 
+    /// Also embed the certificates in FILE (PEM, one or more, or DER) in the
+    /// signature, after the signing certificate and its Certum intermediate —
+    /// e.g. a cross certificate, like `signtool /ac` and `osslsigncode -ac`.
+    /// Repeatable.
+    #[arg(long = "ac", visible_alias = "add-cert", value_name = "FILE")]
+    additional_certs: Vec<PathBuf>,
+
     /// When signing in place, keep the original next to it as `<file>.orig`.
     #[arg(long)]
     backup: bool,
@@ -238,6 +245,20 @@ fn run(cli: &Cli, otp: Otp) -> Result<()> {
         return Ok(());
     }
 
+    // Read the --ac certificates first, so a bad file fails before any network call.
+    let mut additional_certs = Vec::new();
+    for path in &cli.additional_certs {
+        let certs = authenticode::load_certificates(path).context("loading --ac certificates")?;
+        if cli.verbose {
+            eprintln!(
+                "· {} additional certificate(s) from {}",
+                certs.len(),
+                path.display()
+            );
+        }
+        additional_certs.extend(certs);
+    }
+
     let selector = card::Selector::new(cli.card.clone(), cli.cert_serial.clone());
 
     // 1. authenticate (once for the whole batch), through the shared session
@@ -290,8 +311,14 @@ fn run(cli: &Cli, otp: Otp) -> Result<()> {
                     .with_context(|| format!("timestamping {}", file.display()))?,
             )
         };
-        let signed = authenticode::finalize(prep, &signature, &cert_der, ts.as_deref())
-            .with_context(|| format!("assembling signature for {}", file.display()))?;
+        let signed = authenticode::finalize_with_certs(
+            prep,
+            &signature,
+            &cert_der,
+            &additional_certs,
+            ts.as_deref(),
+        )
+        .with_context(|| format!("assembling signature for {}", file.display()))?;
 
         let out = output_path(file, cli.output_dir.as_deref())?;
         write_signed_file(file, &out, &pe, &signed, cli.backup)
@@ -581,6 +608,32 @@ mod tests {
             "app.exe",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn ac_is_repeatable_and_add_cert_is_its_alias() {
+        let parsed = Cli::try_parse_from([
+            "ssign",
+            "-e",
+            "user@example.com",
+            "-T",
+            "123456",
+            "--ac",
+            "cross.pem",
+            "app.exe",
+            "--add-cert",
+            "extra.der",
+            "helper.dll",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.additional_certs,
+            [PathBuf::from("cross.pem"), PathBuf::from("extra.der")]
+        );
+        assert_eq!(
+            parsed.files,
+            [PathBuf::from("app.exe"), PathBuf::from("helper.dll")]
+        );
     }
 
     #[test]
